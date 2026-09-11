@@ -59,7 +59,8 @@ use {
     tokio_util::sync::CancellationToken,
     transaction_scheduler::{
         check_worker::spawn_check_workers,
-        greedy_scheduler::{GreedyScheduler, GreedySchedulerConfig},
+        conflict_aware_scheduler::{ConflictAwareScheduler, ConflictAwareSchedulerConfig},
+        greedy_scheduler::{BLOCK_LIMIT_IN_FLIGHT_DIVISOR, GreedyScheduler, GreedySchedulerConfig},
         receive_and_buffer::TransactionViewReceiveAndBuffer,
     },
     vote_worker::VoteWorker,
@@ -618,52 +619,99 @@ impl BankingStage {
         let bam_decision_maker = decision_maker.clone();
         let bam_scheduler_enabled = bam_enabled.clone();
 
+        // Total in-flight CU across all worker threads. The schedulers divide this by the
+        // worker count, so leaving it fixed while raising `--block-production-num-workers`
+        // silently shrinks each thread's quota — see `SchedulerConfig::target_scheduled_cus`.
+        // When unset the schedulers derive it per leader slot from the bank's block limit,
+        // so it cannot be printed here.
+        let target_scheduled_cus = scheduler_config.target_scheduled_cus;
+        match target_scheduled_cus {
+            Some(cus) => info!(
+                "Scheduler in-flight CU budget: {cus} total across {num_workers} worker(s) = {} \
+                 per worker",
+                cus / num_workers as u64
+            ),
+            None => info!(
+                "Scheduler in-flight CU budget: block limit / {BLOCK_LIMIT_IN_FLIGHT_DIVISOR}, \
+                 across {num_workers} worker(s)"
+            ),
+        }
+
         // Both block production methods currently route to the greedy scheduler.
-        let scheduler = GreedyScheduler::new(
-            work_senders,
-            finished_work_receiver,
-            GreedySchedulerConfig::default(),
-            bundle_account_locker.clone(),
-        );
-        let exit = exit.clone();
-        let shutdown_signal = self.banking_shutdown_signal.clone();
-        threads.push(
-            Builder::new()
-                .name("solBnkTxSched".to_string())
-                .spawn(move || {
-                    let mut scheduler_controller = SchedulerController::new(
-                        0,
-                        exit,
-                        scheduler_config,
-                        decision_maker,
-                        receive_and_buffer,
-                        sharable_banks,
-                        scheduler,
-                        worker_metrics,
-                        priority_floor,
-                        false,
-                        bam_enabled,
-                    );
+        // The two block-production schedulers are different concrete types, so the spawn is a
+        // macro invoked once per branch; only one branch runs, so the captured channels move
+        // exactly once.
+        macro_rules! spawn_scheduler {
+            ($scheduler:ident) => {
+                let exit = exit.clone();
+                let shutdown_signal = self.banking_shutdown_signal.clone();
+                threads.push(
+                    Builder::new()
+                        .name("solBnkTxSched".to_string())
+                        .spawn(move || {
+                            let mut scheduler_controller = SchedulerController::new(
+                                0,
+                                exit,
+                                scheduler_config,
+                                decision_maker,
+                                receive_and_buffer,
+                                sharable_banks,
+                                $scheduler,
+                                worker_metrics,
+                                priority_floor,
+                                false,
+                                bam_enabled,
+                            );
 
-                    match scheduler_controller.run() {
-                        Ok(_) => info!("Scheduler exiting without error"),
-                        Err(SchedulerError::DisconnectedRecvChannel(_)) => {
-                            info!("Upstream disconnected, shutting down banking");
+                            match scheduler_controller.run() {
+                                Ok(_) => info!("Scheduler exiting without error"),
+                                Err(SchedulerError::DisconnectedRecvChannel(_)) => {
+                                    info!("Upstream disconnected, shutting down banking");
 
-                            // NB: We must signal shutdown before dropping the scheduler
-                            //     controller, else, the workers may exit with an error and
-                            //     trigger a new spawn before we have a chance to issue the
-                            //     cancel.
-                            shutdown_signal.cancel();
-                            drop(scheduler_controller);
-                        }
-                        Err(SchedulerError::DisconnectedSendChannel(_)) => {
-                            warn!("Unexpected worker disconnect from scheduler")
-                        }
-                    }
-                })
-                .unwrap(),
-        );
+                                    // NB: We must signal shutdown before dropping the scheduler
+                                    //     controller, else, the workers may exit with an error and
+                                    //     trigger a new spawn before we have a chance to issue the
+                                    //     cancel.
+                                    shutdown_signal.cancel();
+                                    drop(scheduler_controller);
+                                }
+                                Err(SchedulerError::DisconnectedSendChannel(_)) => {
+                                    warn!("Unexpected worker disconnect from scheduler")
+                                }
+                            }
+                        })
+                        .unwrap(),
+                );
+            };
+        }
+
+        // FLOWRA PoC: `FLOWRA_SCHEDULER=conflict-aware` selects the
+        // conflict-aware scheduler; anything else keeps the default greedy
+        // scheduler.
+        if std::env::var("FLOWRA_SCHEDULER").as_deref() == Ok("conflict-aware") {
+            info!("FLOWRA PoC: using conflict-aware scheduler");
+            let scheduler = ConflictAwareScheduler::new(
+                work_senders,
+                finished_work_receiver,
+                ConflictAwareSchedulerConfig {
+                    target_scheduled_cus,
+                    ..ConflictAwareSchedulerConfig::default()
+                },
+                bundle_account_locker.clone(),
+            );
+            spawn_scheduler!(scheduler);
+        } else {
+            let scheduler = GreedyScheduler::new(
+                work_senders,
+                finished_work_receiver,
+                GreedySchedulerConfig {
+                    target_scheduled_cus,
+                    ..GreedySchedulerConfig::default()
+                },
+                bundle_account_locker.clone(),
+            );
+            spawn_scheduler!(scheduler);
+        }
 
         if let Some(bam_dependencies) = bam_dependencies {
             // Spawn BAM workers
@@ -1159,6 +1207,7 @@ mod tests {
             DEFAULT_NUM_WORKERS,
             SchedulerConfig {
                 scheduler_pacing: SchedulerPacing::Disabled,
+                target_scheduled_cus: None,
             },
             None,
             None,
@@ -1229,6 +1278,7 @@ mod tests {
             DEFAULT_NUM_WORKERS,
             SchedulerConfig {
                 scheduler_pacing: SchedulerPacing::Disabled,
+                target_scheduled_cus: None,
             },
             None,
             None,
@@ -1311,6 +1361,7 @@ mod tests {
             DEFAULT_NUM_WORKERS,
             SchedulerConfig {
                 scheduler_pacing: SchedulerPacing::Disabled,
+                target_scheduled_cus: None,
             },
             None,
             None,
@@ -1467,6 +1518,7 @@ mod tests {
                 DEFAULT_NUM_WORKERS,
                 SchedulerConfig {
                     scheduler_pacing: SchedulerPacing::Disabled,
+                    target_scheduled_cus: None,
                 },
                 None,
                 None,
