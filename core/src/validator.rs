@@ -60,6 +60,7 @@ use {
     },
     solana_client::connection_cache::{ConnectionCache, Protocol},
     solana_clock::Slot,
+    solana_cluster_type::ClusterType,
     solana_entry::poh::compute_hash_time,
     solana_epoch_schedule::MAX_LEADER_SCHEDULE_EPOCH_OFFSET,
     solana_genesis_config::GenesisConfig,
@@ -397,6 +398,9 @@ pub struct ValidatorConfig {
     pub validator_exit_backpressure: HashMap<String, Arc<AtomicBool>>,
     pub no_wait_for_vote_to_start_leader: bool,
     pub wait_to_vote_slot: Option<Slot>,
+    // Development-only; see ReplayStageConfig::duplicate_slot_repair_bypass. Validator::new
+    // refuses to start with this set on anything but a Development or Devnet genesis.
+    pub duplicate_slot_repair_bypass: bool,
     pub runtime_config: RuntimeConfig,
     pub block_verification_method: BlockVerificationMethod,
     pub block_production_method: BlockProductionMethod,
@@ -426,7 +430,7 @@ pub struct ValidatorConfig {
     /// Configured external receivers for TVU retransmit-stage shreds.
     /// Does not apply to this validator's own direct leader broadcast path.
     pub shred_retransmit_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-    pub tip_manager_config: TipManagerConfig,
+    pub tip_manager_configs: Vec<TipManagerConfig>,
     pub bam_url: Arc<ArcSwap<Option<crate::bam_discovery::BamUrl>>>,
     /// Skips automatic multicast route detection and multicast receiver updates.
     pub disable_multicast_shred_check: bool,
@@ -489,6 +493,7 @@ impl ValidatorConfig {
             no_wait_for_vote_to_start_leader: true,
             accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             wait_to_vote_slot: None,
+            duplicate_slot_repair_bypass: false,
             runtime_config: RuntimeConfig::default(),
             block_verification_method: BlockVerificationMethod::default(),
             block_production_method: BlockProductionMethod::default(),
@@ -516,7 +521,7 @@ impl ValidatorConfig {
             block_engine_config: Arc::default(),
             shred_receiver_addresses: Arc::default(),
             shred_retransmit_receiver_addresses: Arc::default(),
-            tip_manager_config: TipManagerConfig::default(),
+            tip_manager_configs: vec![TipManagerConfig::default()],
             bam_url: Arc::default(),
             disable_multicast_shred_check: false,
         }
@@ -918,6 +923,20 @@ impl Validator {
         }
         let genesis_config = load_genesis(config, ledger_path)?;
         metrics_config_sanity_check(genesis_config.cluster_type)?;
+
+        if config.duplicate_slot_repair_bypass
+            && !matches!(
+                genesis_config.cluster_type,
+                ClusterType::Development | ClusterType::Devnet
+            )
+        {
+            return Err(anyhow!(
+                "--dangerous-duplicate-slot-repair-bypass suppresses a panic that exists to stop \
+                 a node that disagrees with the cluster on a bank hash. It is only accepted on a \
+                 development or devnet genesis, not on {:?}",
+                genesis_config.cluster_type
+            ));
+        }
 
         info!("Validating accounts paths...");
         *start_progress.write().unwrap() = ValidatorStartProgress::CleaningAccounts;
@@ -1806,6 +1825,7 @@ impl Validator {
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
                 repair_xdp_sender,
                 replay_arena,
+                duplicate_slot_repair_bypass: config.duplicate_slot_repair_bypass,
             },
             &max_slots,
             block_metadata_notifier,
@@ -1916,7 +1936,7 @@ impl Validator {
             votor_event_sender.clone(),
             config.block_engine_config.clone(),
             config.relayer_config.clone(),
-            config.tip_manager_config.clone(),
+            config.tip_manager_configs.clone(),
             broadcast_shred_receivers.clone(),
             config.bam_url.clone(),
         );
