@@ -108,6 +108,7 @@ members = [
     "svm-type-overrides",
     "syscalls",
     "test-validator",
+    "tip-distributor",
     "tls-utils",
     "tokens",
     "tpu-client",
