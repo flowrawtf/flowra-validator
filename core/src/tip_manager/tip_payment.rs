@@ -18,7 +18,13 @@ pub enum TipPaymentError {
 pub type TipPaymentResult<T> = std::result::Result<T, TipPaymentError>;
 
 /// https://github.com/jito-foundation/jito-programs/blob/8f55af0a9b31ac2192415b59ce2c47329ee255a2/mev-programs/programs/tip-payment/src/lib.rs#L715
+///
+/// Mirrors the on-chain account byte-for-byte. `borsh::try_from_slice` errors unless the
+/// whole buffer is consumed, so every field must be declared even when nothing reads it —
+/// `bumps` is load-bearing for deserialization, not leftover state. (Verified against
+/// mainnet: the account is 89 bytes = 8 discriminator + 32 + 32 + 8 + 9.)
 #[derive(BorshDeserialize)]
+#[allow(dead_code)]
 pub struct JitoTipPaymentConfig {
     /// The account claiming tips from the mev_payment accounts.
     tip_receiver: Pubkey,
