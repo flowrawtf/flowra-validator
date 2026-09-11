@@ -12,8 +12,9 @@ use {
     crate::{
         proxy::{
             CONNECTION_BACKOFF, CONNECTION_TIMEOUT, HeartbeatEvent, METRICS_TICK, ProxyError,
-            auth::auth_client_from_endpoint, call_with_timeout, proto_packets_to_batch,
-            report_proxy_error, spawn_runtime_thread,
+            auth::{AuthInterceptor, auth_client_from_endpoint},
+            block_engine_stage::BlockEngineStage,
+            call_with_timeout, proto_packets_to_batch, report_proxy_error, spawn_runtime_thread,
         },
         tonic_endpoint,
     },
@@ -32,8 +33,15 @@ use {
         time::{Duration, Instant},
     },
     tokio::time::{interval, sleep, timeout},
-    tonic::transport::Endpoint,
+    tonic::{
+        codegen::InterceptedService,
+        transport::{Channel, Endpoint},
+    },
 };
+
+/// How often the validator re-pushes its policy to the relayer. Well inside the relayer's
+/// POLICY_TTL so a single missed push cannot expire the policy.
+const PBP_PUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct RelayerStageStats {
@@ -187,6 +195,12 @@ impl RelayerStage {
             interval(local_relayer_config.expected_heartbeat_interval);
         let mut last_heartbeat_ts = Instant::now();
 
+        // The relayer expires a policy that stops being refreshed, so this has to keep ticking.
+        // It is its own interval and not the metrics tick: pushing once a second would be 86,400
+        // pushes a day for a rule set that changes maybe never.
+        let mut pbp_push_interval = interval(PBP_PUSH_INTERVAL);
+        let mut last_pbp_mtime = None;
+
         info!("connected to packet stream");
 
         while !exit.load(Ordering::Relaxed) {
@@ -201,6 +215,9 @@ impl RelayerStage {
                     if last_heartbeat_ts.elapsed() > local_relayer_config.oldest_allowed_heartbeat {
                         return Err(ProxyError::HeartbeatExpired);
                     }
+                }
+                _ = pbp_push_interval.tick() => {
+                    Self::push_pbp_policy(&mut client, &mut last_pbp_mtime).await;
                 }
                 _ = metrics_and_auth_tick.tick() => {
                     relayer_stats = RelayerStageStats::default();
@@ -232,6 +249,39 @@ impl RelayerStage {
             }
         }
         Ok(())
+    }
+
+    /// Push this validator's PBP policy to the relayer fronting its TPU.
+    ///
+    /// The relayer drops on behalf of one validator at a time and keys the policy by the
+    /// authenticated identity on this connection, so what is sent here governs only our own
+    /// stream. The same object goes to the block engine; both return a digest of what they
+    /// stored, and a mismatch between the two means they are enforcing different things.
+    async fn push_pbp_policy(
+        client: &mut RelayerClient<InterceptedService<Channel, AuthInterceptor>>,
+        last_mtime: &mut Option<std::time::SystemTime>,
+    ) {
+        let Some(path) = BlockEngineStage::pbp_config_path() else {
+            return;
+        };
+        let mtime = BlockEngineStage::pbp_mtime(&path);
+        let Some(policy) = BlockEngineStage::load_pbp_policy(&path) else {
+            warn!("FLOWRA_PBP_CONFIG set but policy at {path:?} could not be loaded");
+            return;
+        };
+        match timeout(CONNECTION_TIMEOUT, client.provide_pbp_policy(policy)).await {
+            Ok(Ok(response)) => {
+                let digest = response.into_inner().policy_digest;
+                // Only log on change; this fires on a timer and the policy is usually static.
+                if *last_mtime != mtime {
+                    info!("pushed PBP policy to relayer from {path:?}, digest {digest}");
+                    *last_mtime = mtime;
+                }
+                datapoint_info!("relayer_stage-pbp_policy", ("digest", digest, String),);
+            }
+            Ok(Err(status)) => warn!("relayer provide_pbp_policy failed: {status}"),
+            Err(_) => warn!("relayer provide_pbp_policy timed out"),
+        }
     }
 
     fn handle_relayer_packets(
