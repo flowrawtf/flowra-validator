@@ -10,16 +10,54 @@ use {
             },
         },
         packet_bundle::VerifiedPacketBundle,
+        transaction_priority::transaction_tip_lamports,
     },
     ahash::HashSet,
     arrayvec::ArrayVec,
     smallvec::SmallVec,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
-    solana_runtime::bank::Bank,
+    solana_runtime::bank::{Bank, BankId},
     solana_runtime_transaction::transaction_meta::TransactionMeta,
-    std::collections::VecDeque,
+    solana_svm::transaction_error_metrics::TransactionErrorMetrics,
+    solana_transaction::TransactionError,
+    std::{
+        cmp::Ordering,
+        collections::{BinaryHeap, VecDeque},
+    },
 };
+
+/// The order buffered bundles are handed to execution in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleOrdering {
+    /// Arrival order. What Jito ships.
+    Fifo,
+    /// Highest tip first; equal tips in arrival order.
+    ///
+    /// The leader window, not the cost model, is what runs out on mainnet: bundles still in
+    /// the buffer when the window closes are cleared, and the tip on a cleared bundle was
+    /// measured at five times the tip on a landed one. Under FIFO the order they are tried
+    /// in is the order the engine happened to deliver them.
+    TipPriority,
+}
+
+impl BundleOrdering {
+    /// `FLOWRA_BUNDLE_TIP_PRIORITY=1` selects [`Self::TipPriority`]; anything else is FIFO.
+    pub fn from_env() -> Self {
+        match std::env::var("FLOWRA_BUNDLE_TIP_PRIORITY").as_deref() {
+            Ok("1") => Self::TipPriority,
+            _ => Self::Fifo,
+        }
+    }
+}
+
+/// Bundles removed by [`BundleStorage::prune_stale`], by the reason the working bank would
+/// have rejected them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PruneStats {
+    pub stale_blockhash: u64,
+    pub already_processed: u64,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BundleStorageError {
@@ -31,23 +69,128 @@ pub enum BundleStorageError {
     DuplicateTransaction,
 }
 
+struct BundleTransactionId {
+    container_ids: SmallVec<[usize; 5]>,
+    /// Lamports the bundle transfers to tip accounts, summed over its transactions. Computed
+    /// once at insert; always zero under [`BundleOrdering::Fifo`].
+    tip_lamports: u64,
+    /// Arrival sequence number; the tie-break under tip ordering.
+    seq: u64,
+}
+
+/// Heap key for tip ordering: highest tip first, earliest arrival among equals.
+struct ByTip(BundleTransactionId);
+
+impl PartialEq for ByTip {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.tip_lamports == other.0.tip_lamports && self.0.seq == other.0.seq
+    }
+}
+impl Eq for ByTip {}
+impl PartialOrd for ByTip {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ByTip {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .tip_lamports
+            .cmp(&other.0.tip_lamports)
+            .then_with(|| other.0.seq.cmp(&self.0.seq))
+    }
+}
+
+/// The unprocessed queue, in whichever order the storage was built with.
+enum BundleQueue {
+    Fifo(VecDeque<BundleTransactionId>),
+    Tip(BinaryHeap<ByTip>),
+}
+
+impl BundleQueue {
+    fn with_capacity(ordering: BundleOrdering, capacity: usize) -> Self {
+        match ordering {
+            BundleOrdering::Fifo => Self::Fifo(VecDeque::with_capacity(capacity)),
+            BundleOrdering::TipPriority => Self::Tip(BinaryHeap::with_capacity(capacity)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Fifo(queue) => queue.len(),
+            Self::Tip(heap) => heap.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn push(&mut self, bundle: BundleTransactionId) {
+        match self {
+            Self::Fifo(queue) => queue.push_back(bundle),
+            Self::Tip(heap) => heap.push(ByTip(bundle)),
+        }
+    }
+
+    fn pop(&mut self) -> Option<BundleTransactionId> {
+        match self {
+            Self::Fifo(queue) => queue.pop_front(),
+            Self::Tip(heap) => heap.pop().map(|entry| entry.0),
+        }
+    }
+
+    fn drain(&mut self) -> Vec<BundleTransactionId> {
+        match self {
+            Self::Fifo(queue) => queue.drain(..).collect(),
+            Self::Tip(heap) => heap.drain().map(|entry| entry.0).collect(),
+        }
+    }
+
+    /// Fold the cost-model retry queue back in at a slot boundary. Under FIFO the retries
+    /// go ahead of everything that arrived since, oldest first, as before; under tip
+    /// ordering they simply take their place by tip, with their original arrival as the
+    /// tie-break.
+    fn requeue_retries(&mut self, retries: &mut VecDeque<BundleTransactionId>) {
+        match self {
+            Self::Fifo(queue) => {
+                // the retry queue has the oldest bundles at the front; pop from the back and
+                // push to the front so the oldest ends up at the front of the queue
+                while let Some(bundle) = retries.pop_back() {
+                    queue.push_front(bundle);
+                }
+            }
+            Self::Tip(heap) => heap.extend(retries.drain(..).map(ByTip)),
+        }
+    }
+}
+
 pub struct BundleStorageEntry {
     pub container_ids: SmallVec<[usize; 5]>,
     pub transactions: SmallVec<[RuntimeTransactionView; 5]>,
     pub max_ages: SmallVec<[MaxAge; 5]>,
+    tip_lamports: u64,
+    seq: u64,
 }
 
-/// Bundle storage has two deques: one for unprocessed bundles and another for ones that exceeded
+/// Bundle storage has two queues: one for unprocessed bundles and another for ones that exceeded
 /// the cost model and need to get retried next slot.
 pub struct BundleStorage {
     last_slot: Slot,
     transaction_capacity: usize,
     transaction_view_state_container: TransactionViewStateContainer,
-    // Each bundle is its transactions' container ids.
-    unprocessed_bundles: VecDeque<SmallVec<[usize; 5]>>,
+    ordering: BundleOrdering,
+    /// Tip-account PDAs of every managed tip program; what a transfer must target to count as a
+    /// tip. Empty under FIFO, where tips are not computed.
+    tip_accounts: std::collections::HashSet<Pubkey>,
+    next_seq: u64,
+    unprocessed_bundles: BundleQueue,
     // Storage for bundles that exceeded the cost model for the slot they were last attempted
     // execution on
-    cost_model_buffered_bundles: VecDeque<SmallVec<[usize; 5]>>,
+    cost_model_buffered_bundles: VecDeque<BundleTransactionId>,
+    /// The bank the buffer was last pruned against; pruning runs once per leader bank.
+    last_pruned_bank: Option<BankId>,
 }
 
 fn remove_ids(container: &mut TransactionViewStateContainer, container_ids: &[usize]) {
@@ -59,16 +202,116 @@ fn remove_ids(container: &mut TransactionViewStateContainer, container_ids: &[us
 impl BundleStorage {
     const MAX_PACKETS_PER_BUNDLE: usize = 5;
 
+    /// FIFO storage.
+    #[allow(unused)]
     pub fn with_capacity(transaction_capacity: usize) -> Self {
+        Self::with_ordering(
+            transaction_capacity,
+            BundleOrdering::Fifo,
+            std::collections::HashSet::new(),
+        )
+    }
+
+    /// Storage handing bundles out in `ordering`. `tip_accounts` is only consulted under
+    /// [`BundleOrdering::TipPriority`].
+    pub fn with_ordering(
+        transaction_capacity: usize,
+        ordering: BundleOrdering,
+        tip_accounts: std::collections::HashSet<Pubkey>,
+    ) -> Self {
         Self {
             last_slot: Slot::default(),
             transaction_capacity,
             transaction_view_state_container: TransactionViewStateContainer::with_capacity(
                 transaction_capacity,
             ),
-            unprocessed_bundles: VecDeque::with_capacity(transaction_capacity),
+            ordering,
+            tip_accounts,
+            next_seq: 0,
+            unprocessed_bundles: BundleQueue::with_capacity(ordering, transaction_capacity),
             cost_model_buffered_bundles: VecDeque::with_capacity(transaction_capacity),
+            last_pruned_bank: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ordering(&self) -> BundleOrdering {
+        self.ordering
+    }
+
+    /// Drop buffered bundles that `bank` would reject before execution: an expired (or
+    /// unknown) blockhash, or a signature already in the status cache.
+    ///
+    /// Bundles received before a leader window sit in the buffer until the first slot opens,
+    /// and on mainnet a large share of them are dead by then — the same transaction landed in
+    /// an earlier leader's block, or its blockhash aged out while it waited. Executing each of
+    /// those costs a lock round-trip and a load before it fails, and every one of them runs
+    /// ahead of a live bundle in FIFO order. This applies the same age and status-cache checks
+    /// the bank runs at execution, once per leader bank, over the whole buffer, so the window
+    /// opens on bundles that can still land.
+    ///
+    /// Only these two verdicts prune. Anything else the checks report is left for execution
+    /// to classify, since it may depend on state that changes within the slot. Runs once per
+    /// bank; a second call for the same bank returns zeros.
+    pub fn prune_stale(&mut self, bank: &Bank) -> PruneStats {
+        if self.last_pruned_bank == Some(bank.bank_id()) {
+            return PruneStats::default();
+        }
+        self.last_pruned_bank = Some(bank.bank_id());
+
+        let mut stats = PruneStats::default();
+        let mut error_counters = TransactionErrorMetrics::default();
+        let max_age = bank.max_processing_age();
+        let container = &mut self.transaction_view_state_container;
+
+        // Returns true when the bundle should stay, after counting it if it goes.
+        let mut keep = |bundle: &BundleTransactionId, stats: &mut PruneStats| -> bool {
+            let verdict = {
+                let transactions: SmallVec<[&RuntimeTransactionView; 5]> = bundle
+                    .container_ids
+                    .iter()
+                    .map(|id| {
+                        container
+                            .get_transaction(*id)
+                            .expect("transaction must exist")
+                    })
+                    .collect();
+                let lock_results: SmallVec<[Result<(), TransactionError>; 5]> =
+                    SmallVec::from_elem(Ok(()), transactions.len());
+                bank.check_transactions::<RuntimeTransactionView>(
+                    &transactions,
+                    &lock_results,
+                    max_age,
+                    true,
+                    &mut error_counters,
+                )
+                .into_iter()
+                .find_map(|result| result.err())
+            };
+            match verdict {
+                Some(TransactionError::BlockhashNotFound) => stats.stale_blockhash += 1,
+                Some(TransactionError::AlreadyProcessed) => stats.already_processed += 1,
+                _ => return true,
+            }
+            for container_id in bundle.container_ids.iter() {
+                container.remove_by_id(*container_id);
+            }
+            false
+        };
+
+        for bundle in self.unprocessed_bundles.drain() {
+            if keep(&bundle, &mut stats) {
+                self.unprocessed_bundles.push(bundle);
+            }
+        }
+        let retries = std::mem::take(&mut self.cost_model_buffered_bundles);
+        for bundle in retries {
+            if keep(&bundle, &mut stats) {
+                self.cost_model_buffered_bundles.push_back(bundle);
+            }
+        }
+
+        stats
     }
 
     pub fn unprocessed_bundles_len(&self) -> usize {
@@ -93,7 +336,11 @@ impl BundleStorage {
                 .retry_transaction(transaction);
         }
         self.cost_model_buffered_bundles
-            .push_back(bundle.container_ids);
+            .push_back(BundleTransactionId {
+                container_ids: bundle.container_ids,
+                tip_lamports: bundle.tip_lamports,
+                seq: bundle.seq,
+            });
     }
 
     /// Destroys a bundle by removing the transactions from the transaction_view_state_container.
@@ -111,22 +358,18 @@ impl BundleStorage {
     /// Bundles survive a same-slot bank replacement; execution re-checks fork-dependent state.
     pub fn pop_bundle(&mut self, slot: Slot) -> Option<BundleStorageEntry> {
         if slot != self.last_slot {
-            // the cost_model_buffered_bundles has the oldest bundles at the front of the queue
-            // we need to pop from the back of that queue and insert to the front of the unprocessed_bundles queue so by the time we reach the front,
-            // the oldest bundle is at the front of the unprocessed_bundles queue
-            while let Some(bundle) = self.cost_model_buffered_bundles.pop_back() {
-                self.unprocessed_bundles.push_front(bundle);
-            }
-
+            self.unprocessed_bundles
+                .requeue_retries(&mut self.cost_model_buffered_bundles);
             self.last_slot = slot;
         }
 
         // only want to pop from the unprocessed bundles queue and wait for slot boundary to refresh from cost_model_buffered_bundles
-        let container_ids = self.unprocessed_bundles.pop_front()?;
+        let bundle = self.unprocessed_bundles.pop()?;
         let (bundle_transactions, bundle_max_ages): (
             SmallVec<[RuntimeTransactionView; 5]>,
             SmallVec<[MaxAge; 5]>,
-        ) = container_ids
+        ) = bundle
+            .container_ids
             .iter()
             .map(|id| {
                 self.transaction_view_state_container
@@ -137,9 +380,11 @@ impl BundleStorage {
             .unzip();
 
         Some(BundleStorageEntry {
-            container_ids,
+            container_ids: bundle.container_ids,
             transactions: bundle_transactions,
             max_ages: bundle_max_ages,
+            tip_lamports: bundle.tip_lamports,
+            seq: bundle.seq,
         })
     }
 
@@ -209,7 +454,27 @@ impl BundleStorage {
             return Err(BundleStorageError::DuplicateTransaction);
         }
 
-        self.unprocessed_bundles.push_back(container_ids);
+        let tip_lamports = match self.ordering {
+            BundleOrdering::Fifo => 0,
+            BundleOrdering::TipPriority => container_ids
+                .iter()
+                .map(|id| {
+                    let transaction = self
+                        .transaction_view_state_container
+                        .get_transaction(*id)
+                        .expect("transaction must exist");
+                    transaction_tip_lamports(transaction, &self.tip_accounts)
+                })
+                .fold(0u64, u64::saturating_add),
+        };
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        self.unprocessed_bundles.push(BundleTransactionId {
+            container_ids,
+            tip_lamports,
+            seq,
+        });
 
         Ok(())
     }
@@ -232,12 +497,13 @@ impl BundleStorage {
 
     pub fn clear(&mut self) -> usize {
         let num_bundles = self.unprocessed_bundles.len() + self.cost_model_buffered_bundles.len();
-        for container_ids in self
+        for bundle in self
             .unprocessed_bundles
-            .drain(..)
+            .drain()
+            .into_iter()
             .chain(self.cost_model_buffered_bundles.drain(..))
         {
-            remove_ids(&mut self.transaction_view_state_container, &container_ids);
+            remove_ids(&mut self.transaction_view_state_container, &bundle.container_ids);
         }
         num_bundles
     }
@@ -248,7 +514,9 @@ pub(super) mod tests {
     use {
         crate::{
             banking_stage::transaction_scheduler::receive_and_buffer::PacketHandlingError,
-            bundle_stage::bundle_storage::{BundleStorage, BundleStorageError},
+            bundle_stage::bundle_storage::{
+                BundleOrdering, BundleStorage, BundleStorageEntry, BundleStorageError, PruneStats,
+            },
             packet_bundle::VerifiedPacketBundle,
         },
         agave_feature_set::increase_tx_v1_account_lock_limit,
@@ -258,7 +526,7 @@ pub(super) mod tests {
             self as address_lookup_table,
             state::{AddressLookupTable, LookupTableMeta},
         },
-        solana_genesis_config::GenesisConfig,
+        solana_genesis_config::{GenesisConfig, create_genesis_config},
         solana_hash::Hash,
         solana_instruction::{AccountMeta, Instruction},
         solana_keypair::Keypair,
@@ -270,6 +538,7 @@ pub(super) mod tests {
         },
         solana_pubkey::Pubkey,
         solana_runtime::bank::{Bank, NewBankOptions},
+        solana_signature::Signature,
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::{Transaction, versioned::VersionedTransaction},
@@ -385,6 +654,335 @@ pub(super) mod tests {
         drop(bundle_batch);
         drop(writer_batch);
         storage.destroy_bundle(entry);
+    }
+
+    fn bundle_of(transaction: Transaction) -> VerifiedPacketBundle {
+        VerifiedPacketBundle::new(PacketBatch::from(vec![
+            BytesPacket::from_data(transaction).unwrap(),
+        ]))
+    }
+
+    #[test]
+    fn test_prune_stale_drops_expired_blockhash_and_keeps_live() {
+        let (genesis_config, mint_keypair) = create_genesis_config(10_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let recipient = Pubkey::new_unique();
+        let live = solana_system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            1,
+            bank.last_blockhash(),
+        );
+        // A blockhash the bank has never seen: dead on arrival.
+        let dead =
+            solana_system_transaction::transfer(&mint_keypair, &recipient, 2, Hash::new_unique());
+
+        let mut bundle_storage = BundleStorage::with_capacity(4);
+        let blacklist = HashSet::new();
+        assert!(
+            bundle_storage
+                .insert_bundle(bundle_of(dead), &bank, &bank, &blacklist)
+                .is_ok()
+        );
+        assert!(
+            bundle_storage
+                .insert_bundle(bundle_of(live), &bank, &bank, &blacklist)
+                .is_ok()
+        );
+        assert_eq!(bundle_storage.unprocessed_bundles_len(), 2);
+        assert_eq!(bundle_storage.num_packets_buffered(), 2);
+
+        assert_eq!(
+            bundle_storage.prune_stale(&bank),
+            PruneStats {
+                stale_blockhash: 1,
+                already_processed: 0
+            }
+        );
+        assert_eq!(bundle_storage.unprocessed_bundles_len(), 1);
+        assert_eq!(bundle_storage.num_packets_buffered(), 1);
+
+        // The survivor is the live one, and it is still poppable.
+        let popped = bundle_storage
+            .pop_bundle(bank.slot())
+            .unwrap();
+        assert_eq!(popped.transactions.len(), 1);
+        assert_eq!(
+            *popped.transactions[0].recent_blockhash(),
+            bank.last_blockhash()
+        );
+        bundle_storage.destroy_bundle(popped);
+
+        // Same bank again: nothing to do.
+        assert_eq!(bundle_storage.prune_stale(&bank), PruneStats::default());
+    }
+
+    #[test]
+    fn test_prune_stale_drops_already_processed() {
+        let (genesis_config, mint_keypair) = create_genesis_config(10_000_000);
+        // Executing a transaction needs the program cache's fork graph, which only the
+        // bank-forks constructor wires up.
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let recipient = Pubkey::new_unique();
+        let transaction = solana_system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            bank.get_minimum_balance_for_rent_exemption(0),
+            bank.last_blockhash(),
+        );
+        // Land it first, so its signature is in the status cache.
+        bank.process_transaction(&transaction).unwrap();
+
+        let mut bundle_storage = BundleStorage::with_capacity(4);
+        let blacklist = HashSet::new();
+        assert!(
+            bundle_storage
+                .insert_bundle(bundle_of(transaction), &bank, &bank, &blacklist)
+                .is_ok()
+        );
+
+        assert_eq!(
+            bundle_storage.prune_stale(&bank),
+            PruneStats {
+                stale_blockhash: 0,
+                already_processed: 1
+            }
+        );
+        assert_eq!(bundle_storage.unprocessed_bundles_len(), 0);
+        assert_eq!(bundle_storage.num_packets_buffered(), 0);
+    }
+
+    #[test]
+    fn test_prune_stale_covers_cost_model_retry_queue() {
+        let (genesis_config, mint_keypair) = create_genesis_config(10_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let recipient = Pubkey::new_unique();
+        let dead =
+            solana_system_transaction::transfer(&mint_keypair, &recipient, 2, Hash::new_unique());
+
+        let mut bundle_storage = BundleStorage::with_capacity(4);
+        let blacklist = HashSet::new();
+        assert!(
+            bundle_storage
+                .insert_bundle(bundle_of(dead), &bank, &bank, &blacklist)
+                .is_ok()
+        );
+        // Pop it and push it back through the cost-model retry path.
+        let popped = bundle_storage
+            .pop_bundle(bank.slot())
+            .unwrap();
+        bundle_storage.retry_bundle(popped);
+        assert_eq!(bundle_storage.cost_model_buffered_bundles_len(), 1);
+
+        assert_eq!(
+            bundle_storage.prune_stale(&bank),
+            PruneStats {
+                stale_blockhash: 1,
+                already_processed: 0
+            }
+        );
+        assert_eq!(bundle_storage.cost_model_buffered_bundles_len(), 0);
+        assert_eq!(bundle_storage.num_packets_buffered(), 0);
+    }
+
+    fn tip_tx(payer: &Keypair, tip_account: &Pubkey, lamports: u64) -> Transaction {
+        solana_system_transaction::transfer(payer, tip_account, lamports, Hash::default())
+    }
+
+    fn tip_storage(tip_account: Pubkey) -> BundleStorage {
+        BundleStorage::with_ordering(
+            100,
+            BundleOrdering::TipPriority,
+            std::collections::HashSet::from([tip_account]),
+        )
+    }
+
+    fn first_signature(entry: &BundleStorageEntry) -> Signature {
+        entry.transactions[0].signatures()[0]
+    }
+
+    /// Pop every bundle in order, returning each one's leading signature.
+    fn pop_all(storage: &mut BundleStorage, slot: Slot) -> Vec<Signature> {
+        let mut order = Vec::new();
+        while let Some(entry) = storage.pop_bundle(slot) {
+            order.push(first_signature(&entry));
+            storage.destroy_bundle(entry);
+        }
+        order
+    }
+
+    #[test]
+    fn test_tip_priority_pops_highest_tip_first() {
+        let bank = Bank::new_for_tests(&GenesisConfig::default());
+        let tip_account = Pubkey::new_unique();
+        let payer = Keypair::new();
+        let mut storage = tip_storage(tip_account);
+        assert_eq!(storage.ordering(), BundleOrdering::TipPriority);
+
+        let txs: Vec<Transaction> = [100, 300, 200]
+            .iter()
+            .map(|lamports| tip_tx(&payer, &tip_account, *lamports))
+            .collect();
+        for tx in &txs {
+            storage
+                .insert_bundle(bundle_of(tx.clone()), &bank, &bank, &HashSet::new())
+                .unwrap();
+        }
+
+        assert_eq!(
+            pop_all(&mut storage, bank.slot()),
+            vec![
+                txs[1].signatures[0],
+                txs[2].signatures[0],
+                txs[0].signatures[0]
+            ]
+        );
+        assert_eq!(storage.num_packets_buffered(), 0);
+    }
+
+    #[test]
+    fn test_tip_priority_equal_tips_keep_arrival_order() {
+        let bank = Bank::new_for_tests(&GenesisConfig::default());
+        let tip_account = Pubkey::new_unique();
+        let mut storage = tip_storage(tip_account);
+
+        // Distinct payers so the transactions differ while the tips do not.
+        let txs: Vec<Transaction> = (0..3)
+            .map(|_| tip_tx(&Keypair::new(), &tip_account, 100))
+            .collect();
+        for tx in &txs {
+            storage
+                .insert_bundle(bundle_of(tx.clone()), &bank, &bank, &HashSet::new())
+                .unwrap();
+        }
+
+        assert_eq!(
+            pop_all(&mut storage, bank.slot()),
+            txs.iter().map(|tx| tx.signatures[0]).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_tip_priority_untipped_bundle_sorts_last() {
+        let bank = Bank::new_for_tests(&GenesisConfig::default());
+        let tip_account = Pubkey::new_unique();
+        let mut storage = tip_storage(tip_account);
+
+        // A transfer to something other than a tip account is not a tip.
+        let untipped = tip_tx(&Keypair::new(), &Pubkey::new_unique(), 1_000_000);
+        let tipped = tip_tx(&Keypair::new(), &tip_account, 50);
+        storage
+            .insert_bundle(bundle_of(untipped.clone()), &bank, &bank, &HashSet::new())
+            .unwrap();
+        storage
+            .insert_bundle(bundle_of(tipped.clone()), &bank, &bank, &HashSet::new())
+            .unwrap();
+
+        assert_eq!(
+            pop_all(&mut storage, bank.slot()),
+            vec![tipped.signatures[0], untipped.signatures[0]]
+        );
+    }
+
+    #[test]
+    fn test_tip_priority_retries_merge_by_tip_next_slot() {
+        let bank = Bank::new_for_tests(&GenesisConfig::default());
+        let tip_account = Pubkey::new_unique();
+        let payer = Keypair::new();
+        let mut storage = tip_storage(tip_account);
+
+        let retried = tip_tx(&payer, &tip_account, 300);
+        storage
+            .insert_bundle(bundle_of(retried.clone()), &bank, &bank, &HashSet::new())
+            .unwrap();
+        let entry = storage.pop_bundle(bank.slot()).unwrap();
+        storage.retry_bundle(entry);
+        assert_eq!(storage.cost_model_buffered_bundles_len(), 1);
+
+        // Two arrive after the retry: one richer, one poorer.
+        let richer = tip_tx(&payer, &tip_account, 500);
+        let poorer = tip_tx(&payer, &tip_account, 100);
+        for tx in [&richer, &poorer] {
+            storage
+                .insert_bundle(bundle_of(tx.clone()), &bank, &bank, &HashSet::new())
+                .unwrap();
+        }
+        // Still the same slot: the retry stays parked.
+        let entry = storage.pop_bundle(bank.slot()).unwrap();
+        assert_eq!(first_signature(&entry), richer.signatures[0]);
+        storage.destroy_bundle(entry);
+
+        // Next slot: the retry is folded back in by tip, ahead of the poorer newcomer.
+        assert_eq!(
+            pop_all(&mut storage, bank.slot() + 1),
+            vec![retried.signatures[0], poorer.signatures[0]]
+        );
+        assert_eq!(storage.cost_model_buffered_bundles_len(), 0);
+    }
+
+    #[test]
+    fn test_fifo_ignores_tips() {
+        let bank = Bank::new_for_tests(&GenesisConfig::default());
+        let tip_account = Pubkey::new_unique();
+        let payer = Keypair::new();
+        let mut storage = BundleStorage::with_capacity(100);
+        assert_eq!(storage.ordering(), BundleOrdering::Fifo);
+
+        let small = tip_tx(&payer, &tip_account, 100);
+        let large = tip_tx(&payer, &tip_account, 300);
+        for tx in [&small, &large] {
+            storage
+                .insert_bundle(bundle_of(tx.clone()), &bank, &bank, &HashSet::new())
+                .unwrap();
+        }
+        assert_eq!(
+            pop_all(&mut storage, bank.slot()),
+            vec![small.signatures[0], large.signatures[0]]
+        );
+    }
+
+    #[test]
+    fn test_prune_stale_keeps_tip_order() {
+        let (genesis_config, mint_keypair) = create_genesis_config(10_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let tip_account = Pubkey::new_unique();
+        let mut storage = tip_storage(tip_account);
+
+        let dead = solana_system_transaction::transfer(
+            &mint_keypair,
+            &tip_account,
+            900,
+            Hash::new_unique(),
+        );
+        let live_small = solana_system_transaction::transfer(
+            &mint_keypair,
+            &tip_account,
+            100,
+            bank.last_blockhash(),
+        );
+        let live_large = solana_system_transaction::transfer(
+            &mint_keypair,
+            &tip_account,
+            300,
+            bank.last_blockhash(),
+        );
+        for tx in [&dead, &live_small, &live_large] {
+            storage
+                .insert_bundle(bundle_of(tx.clone()), &bank, &bank, &HashSet::new())
+                .unwrap();
+        }
+
+        assert_eq!(
+            storage.prune_stale(&bank),
+            PruneStats {
+                stale_blockhash: 1,
+                already_processed: 0
+            }
+        );
+        assert_eq!(
+            pop_all(&mut storage, bank.slot()),
+            vec![live_large.signatures[0], live_small.signatures[0]]
+        );
     }
 
     #[test]
