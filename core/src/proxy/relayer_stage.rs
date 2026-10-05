@@ -13,7 +13,7 @@ use {
         proxy::{
             CONNECTION_BACKOFF, CONNECTION_TIMEOUT, HeartbeatEvent, METRICS_TICK, ProxyError,
             auth::{AuthInterceptor, auth_client_from_endpoint},
-            block_engine_stage::BlockEngineStage,
+            block_engine_stage::{AbortOnDrop, BlockEngineStage},
             call_with_timeout, proto_packets_to_batch, report_proxy_error, spawn_runtime_thread,
         },
         tonic_endpoint,
@@ -198,8 +198,21 @@ impl RelayerStage {
         // The relayer expires a policy that stops being refreshed, so this has to keep ticking.
         // It is its own interval and not the metrics tick: pushing once a second would be 86,400
         // pushes a day for a rule set that changes maybe never.
-        let mut pbp_push_interval = interval(PBP_PUSH_INTERVAL);
-        let mut last_pbp_mtime = None;
+        //
+        // It runs beside the packet loop, not in it: a push waits up to `CONNECTION_TIMEOUT`,
+        // and awaited here it would stop the TPU packets this loop forwards (and the heartbeat
+        // check) for that long.
+        let _pbp_push = AbortOnDrop(tokio::spawn({
+            let mut client = client.clone();
+            async move {
+                let mut pbp_push_interval = interval(PBP_PUSH_INTERVAL);
+                let mut last_pbp_mtime = None;
+                loop {
+                    pbp_push_interval.tick().await;
+                    Self::push_pbp_policy(&mut client, &mut last_pbp_mtime).await;
+                }
+            }
+        }));
 
         info!("connected to packet stream");
 
@@ -215,9 +228,6 @@ impl RelayerStage {
                     if last_heartbeat_ts.elapsed() > local_relayer_config.oldest_allowed_heartbeat {
                         return Err(ProxyError::HeartbeatExpired);
                     }
-                }
-                _ = pbp_push_interval.tick() => {
-                    Self::push_pbp_policy(&mut client, &mut last_pbp_mtime).await;
                 }
                 _ = metrics_and_auth_tick.tick() => {
                     relayer_stats = RelayerStageStats::default();
