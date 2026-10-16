@@ -427,6 +427,45 @@ pub struct BundleStage {
     bundle_thread: JoinHandle<()>,
 }
 
+/// What one round of tip-program maintenance means for the bundles waiting on a bank.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TipCrankOutcome {
+    failures: usize,
+    /// The primary (our own) program failed in a way that can succeed on a later poll.
+    primary_retryable: bool,
+    /// The primary program's receiver chain is broken on this bank for good: a blocking step
+    /// (initialize, the TDA, the receiver) failed with an error a retry cannot clear, so the
+    /// tip receiver may still name the previous leader.
+    primary_stale: bool,
+}
+
+impl TipCrankOutcome {
+    /// Record a step that failed for good. `blocking` is whether later steps of the same
+    /// program read what this one was supposed to write.
+    fn record_failure(&mut self, primary: bool, blocking: bool, error: &BundleExecutionError) {
+        self.failures += 1;
+        if !primary {
+            return;
+        }
+        match error {
+            BundleExecutionError::ErrorRetryable => self.primary_retryable = true,
+            BundleExecutionError::ErrorNonRetryable if blocking => self.primary_stale = true,
+            BundleExecutionError::ErrorNonRetryable => {}
+        }
+    }
+
+    /// Hold bundles while our own program's crank can still succeed in this slot.
+    fn hold_bundles(&self) -> bool {
+        self.primary_retryable
+    }
+
+    /// Skip bundles on this bank: our own program's receiver chain failed for good, so they
+    /// would run against a stale tip receiver and the next crank would sweep their tips to it.
+    fn skip_bundles(&self) -> bool {
+        self.primary_stale
+    }
+}
+
 impl BundleStage {
     #[allow(clippy::new_ret_no_self)]
     #[allow(clippy::too_many_arguments)]
@@ -731,8 +770,9 @@ impl BundleStage {
         }
 
         // Tip state lives in the bank, so a same-slot replacement bank needs its own upkeep.
+        // `last_tip_update` is `(bank id, done)`; `false` marks a counted retryable failure.
         if *last_tip_update != Some((bank.bank_id(), true)) {
-            let failures = Self::handle_tip_programs(
+            let outcome = Self::handle_tip_programs(
                 bank,
                 bundle_account_locker,
                 consumer,
@@ -741,12 +781,33 @@ impl BundleStage {
                 block_builder_fee_info,
                 consume_worker_metrics,
             );
-            if failures > 0 {
-                bundle_stage_metrics.tip_programs_error += failures as u64;
-                // Do NOT return — tip programs may not exist on devnet/testnet, and an
-                // upstream program we cannot crank must not stop us building the block.
-                // Bundles are still valid and should be processed.
+            if outcome.failures > 0 {
+                bundle_stage_metrics.tip_programs_error += outcome.failures as u64;
             }
+            if outcome.hold_bundles() {
+                // Our own program's crank can still succeed on this bank. Bundles run now would
+                // tip PDAs whose receiver still names the previous leader, and the next
+                // successful crank would pay those tips out to it. Retry on the next poll,
+                // counting and logging the failure once per bank.
+                if last_tip_update.replace((bank.bank_id(), false))
+                    != Some((bank.bank_id(), false))
+                {
+                    bundle_stage_metrics.tip_programs_error += outcome.failures as u64;
+                    error!("tip programs error, not processing bundles");
+                }
+                return;
+            }
+            bundle_stage_metrics.tip_programs_error += outcome.failures as u64;
+            if outcome.skip_bundles() {
+                // Our own program's receiver chain is broken on this bank and a retry cannot
+                // mend it, so the tip receiver may still name the previous leader. Bundles must
+                // not run against it; the next bank gets its own crank.
+                error!("tip programs error, not processing bundles on this bank");
+                *tip_upkeep_failed_bank_id = Some(bank.bank_id());
+                return;
+            }
+            // Anything else (an upstream program we do not control, a block builder the
+            // program rejects) must not stop us building the block.
             *last_tip_update = Some((bank.bank_id(), true));
         }
 
@@ -853,21 +914,24 @@ impl BundleStage {
         cluster_info: &Arc<ClusterInfo>,
         block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
-    ) -> usize {
+    ) -> TipCrankOutcome {
         // Tip programs fund PDAs with Rent::get().minimum_balance(). When rent is
         // free (local-cluster), that is 0 lamports and accounts-db drops the
         // accounts, so init/crank can never succeed. Skip instead of retrying
         // doomed work every poll.
         if bank.rent_collector().rent.minimum_balance(0) == 0 {
             debug!("skipping tip program init/crank because rent is free");
-            return 0;
+            return TipCrankOutcome::default();
         }
         let keypair = cluster_info.keypair();
         let bb_info = block_builder_fee_info.load();
-        let mut failures = 0usize;
+        let mut outcome = TipCrankOutcome::default();
 
-        for tip_manager in tip_managers.iter() {
+        // Programs are cranked independently: a program we cannot crank (wrong config, an
+        // upstream program we do not fully control) must not stop us cranking the others.
+        for (index, tip_manager) in tip_managers.iter().enumerate() {
             let program = tip_manager.tip_payment_program_id();
+            let primary = index == 0;
 
             if let Err(e) = Self::handle_initialize_tip_programs(
                 bank,
@@ -878,15 +942,20 @@ impl BundleStage {
                 &keypair,
             ) {
                 warn!("tip program {program} initialize failed: {e:?}");
-                failures += 1;
+                outcome.record_failure(primary, true, &e);
                 continue;
             }
 
             let steps = match tip_manager.get_crank_steps(bank, &keypair, &bb_info) {
                 Ok(steps) => steps,
                 Err(e) => {
+                    // The config the crank reads is missing or unreadable; the chain cannot run.
                     warn!("tip program {program} crank could not be built: {e:?}");
-                    failures += 1;
+                    outcome.record_failure(
+                        primary,
+                        true,
+                        &BundleExecutionError::ErrorNonRetryable,
+                    );
                     continue;
                 }
             };
@@ -901,7 +970,7 @@ impl BundleStage {
                     consume_worker_metrics,
                 ) {
                     warn!("tip program {program} crank step {} failed: {e:?}", step.label);
-                    failures += 1;
+                    outcome.record_failure(primary, step.blocking, &e);
                     if step.blocking {
                         // Later steps read what this one was supposed to write.
                         break;
@@ -910,7 +979,7 @@ impl BundleStage {
             }
         }
 
-        failures
+        outcome
     }
 
     fn handle_initialize_tip_programs(
@@ -1555,6 +1624,40 @@ mod tests {
         assert_eq!(storage.num_packets_buffered(), 0);
     }
 
+    #[test]
+    fn test_retryable_primary_crank_failure_holds_bundles() {
+        let mut outcome = TipCrankOutcome::default();
+        outcome.record_failure(true, true, &BundleExecutionError::ErrorRetryable);
+        assert_eq!(outcome.failures, 1);
+        assert!(outcome.hold_bundles());
+        assert!(!outcome.skip_bundles());
+    }
+
+    #[test]
+    fn test_primary_receiver_chain_broken_for_good_skips_bundles() {
+        let mut outcome = TipCrankOutcome::default();
+        // Our own program's receiver step failing for good (e.g. not deployed on this cluster).
+        outcome.record_failure(true, true, &BundleExecutionError::ErrorNonRetryable);
+        assert_eq!(outcome.failures, 1);
+        assert!(!outcome.hold_bundles());
+        assert!(outcome.skip_bundles());
+    }
+
+    #[test]
+    fn test_crank_failures_that_cannot_succeed_this_slot_do_not_hold_bundles() {
+        let mut outcome = TipCrankOutcome::default();
+        // An upstream program we cannot crank, even transiently.
+        outcome.record_failure(false, true, &BundleExecutionError::ErrorRetryable);
+        // An upstream program whose receiver chain is broken for good.
+        outcome.record_failure(false, true, &BundleExecutionError::ErrorNonRetryable);
+        // Our own block builder rejected by the program: a fee-routing preference, nothing
+        // downstream reads it, so the receiver set just before it is still ours.
+        outcome.record_failure(true, false, &BundleExecutionError::ErrorNonRetryable);
+        assert_eq!(outcome.failures, 3);
+        assert!(!outcome.hold_bundles());
+        assert!(!outcome.skip_bundles());
+    }
+
     #[test_case::test_case(Rent::free(), false; "free_rent_drops_accounts")]
     #[test_case::test_case(Rent::default(), true; "default_rent_persists_accounts")]
     fn test_tip_program_accounts_with_zero_fees(rent: Rent, persists: bool) {
@@ -1749,7 +1852,11 @@ mod tests {
         }
     }
 
-    /// A non-retryable tip crank failure must not let bundles run against the stale tip config.
+    /// A non-retryable failure of our own receiver chain must not let bundles run against the
+    /// stale tip config. The chain breaks at the tip distribution account: the configured vote
+    /// account is not one, so the program rejects the initialize and the receiver never moves.
+    /// (A rejected block builder alone does not qualify: the receiver step before it lands and
+    /// the receiver is ours.)
     #[test]
     fn test_bundles_skipped_while_tip_crank_fails() {
         let TestFixture {
@@ -1758,17 +1865,15 @@ mod tests {
         } = create_genesis_config(2);
         let (root, bank_forks) =
             Bank::new_with_bank_forks_for_tests(&genesis_config_info.genesis_config);
-        let tip_manager = jito_tip_manager(
-            Pubkey::new_unique(),
-            genesis_config_info.voting_keypair.pubkey(),
-        );
+        let not_a_vote_account = Pubkey::new_unique();
+        let tip_manager = jito_tip_manager(Pubkey::new_unique(), not_a_vote_account);
         let tip_managers = TipManagers::new(vec![jito_tip_manager_config(
             Pubkey::new_unique(),
-            genesis_config_info.voting_keypair.pubkey(),
+            not_a_vote_account,
         )]);
         let block_builder_fee_info = Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
             block_builder: leader_keypair.pubkey(),
-            block_builder_commission: 101,
+            block_builder_commission: 10,
         }));
         let leader_pubkey = leader_keypair.pubkey();
         let cluster_info = Arc::new(ClusterInfo::new(
@@ -1840,8 +1945,8 @@ mod tests {
         assert_eq!(tip_upkeep_failed_bank_id, Some(bank.bank_id()));
         assert_eq!(bundle_storage.unprocessed_bundles_len(), 1);
 
-        // Init landed, so the config exists. Its receiver is stale: the crank that would point
-        // it at our TDA is exactly what failed.
+        // Init landed, so the config exists. Its receiver is stale: the TDA it would point at
+        // was never created, so the receiver step behind it never ran.
         let config_account = bank
             .get_account(&tip_manager.tip_payment_config_pubkey())
             .expect("init should have written the tip payment config");
