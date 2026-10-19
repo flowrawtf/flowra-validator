@@ -769,8 +769,11 @@ impl BundleStage {
             return;
         }
 
-        // Tip state lives in the bank, so a same-slot replacement bank needs its own upkeep.
-        // `last_tip_update` is `(bank id, done)`; `false` marks a counted retryable failure.
+        // Keyed by bank, not slot: an Alpenglow sad handover replaces the leader bank for the
+        // same slot with one built on a different parent, and the crank committed to the
+        // cleared bank is gone with it. Tip state lives in the bank, so the replacement needs
+        // its own upkeep. `last_tip_update` is `(bank id, done)`; `false` marks a counted
+        // retryable failure.
         if *last_tip_update != Some((bank.bank_id(), true)) {
             let outcome = Self::handle_tip_programs(
                 bank,
