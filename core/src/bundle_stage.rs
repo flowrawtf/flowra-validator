@@ -21,7 +21,7 @@ use {
         },
         packet_bundle::VerifiedPacketBundle,
         proxy::block_engine_stage::BlockBuilderFeeInfo,
-        tip_manager::{TipManager, TipManagers},
+        tip_manager::{CrankStep, TipManager, TipManagers},
     },
     agave_votor::slot_clock::SharedAlpenglowSlotClock,
     ahash::HashSet,
@@ -1014,23 +1014,24 @@ impl BundleStage {
                 }
             };
 
-            for step in steps {
-                if let Err(e) = Self::execute_tip_bundle(
-                    step.label,
-                    bank,
-                    &step.txs,
-                    bundle_account_locker,
-                    consumer,
-                    consume_worker_metrics,
-                ) {
-                    warn!("tip program {program} crank step {} failed: {e:?}", step.label);
-                    outcome.record_failure(primary, &e);
-                    if step.blocking {
-                        // Later steps read what this one was supposed to write.
-                        break;
-                    }
-                }
-            }
+            // A failing step with a fallback is retried as its split steps; a failing
+            // blocking step without one ends this program's chain, since later steps read
+            // what it was supposed to write. `execute_tip_bundle` names the step and its
+            // commit results when it fails.
+            CrankStep::run_chain(
+                steps,
+                &mut |step| {
+                    Self::execute_tip_bundle(
+                        step.label,
+                        bank,
+                        &step.txs,
+                        bundle_account_locker,
+                        consumer,
+                        consume_worker_metrics,
+                    )
+                },
+                &mut |_step, error| outcome.record_failure(primary, error),
+            );
         }
 
         outcome
@@ -1369,6 +1370,7 @@ mod tests {
         bank: &Bank,
         leader_keypair: &Keypair,
         vote_account: Pubkey,
+        block_builder_fee_info: &BlockBuilderFeeInfo,
     ) -> (bool, bool, crate::tip_manager::Result<Vec<CrankStep>>) {
         let tip_manager = TipManager::new(TipManagerConfig {
             tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
@@ -1397,14 +1399,7 @@ mod tests {
         let config_account_exists = bank
             .get_account(&tip_manager.tip_payment_config_pubkey())
             .is_some();
-        let crank = tip_manager.get_crank_steps(
-            bank,
-            leader_keypair,
-            &BlockBuilderFeeInfo {
-                block_builder: leader_keypair.pubkey(),
-                block_builder_commission: 0,
-            },
-        );
+        let crank = tip_manager.get_crank_steps(bank, leader_keypair, block_builder_fee_info);
 
         (init_executed_ok, config_account_exists, crank)
     }
@@ -1671,6 +1666,10 @@ mod tests {
             &bank,
             &leader_keypair,
             genesis_config_info.voting_keypair.pubkey(),
+            &BlockBuilderFeeInfo {
+                block_builder: leader_keypair.pubkey(),
+                block_builder_commission: 0,
+            },
         );
 
         assert!(init_committed_ok, "init transactions should commit");
@@ -1694,6 +1693,57 @@ mod tests {
                 step_labels(&crank)
             );
         }
+    }
+
+    #[test]
+    fn test_opening_crank_is_one_transaction_with_split_fallback() {
+        let TestFixture {
+            genesis_config_info,
+            leader_keypair,
+        } = create_genesis_config_with_rent(2, Rent::default(), FeeRateGovernor::new(0, 0));
+        let (bank, bank_forks) =
+            Bank::new_with_bank_forks_for_tests(&genesis_config_info.genesis_config);
+        let bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 1);
+        bank_forks.write().unwrap().insert(bank);
+        let bank = bank_forks.read().unwrap().working_bank();
+
+        // Freshly initialised, with a block builder other than the initialiser: the
+        // receiver and the block builder both need setting.
+        let (_, _, crank) = execute_tip_program_maintenance(
+            &bank,
+            &leader_keypair,
+            genesis_config_info.voting_keypair.pubkey(),
+            &BlockBuilderFeeInfo {
+                block_builder: Pubkey::new_unique(),
+                block_builder_commission: 10,
+            },
+        );
+        let steps = crank.unwrap();
+        let labels: Vec<_> = steps.iter().map(|step| step.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "init_tip_distribution_account",
+                "change_tip_receiver_and_block_builder"
+            ]
+        );
+        let merged = &steps[1];
+        assert!(merged.blocking);
+        assert_eq!(merged.txs.len(), 1);
+        // Two instructions in one transaction: one execution, one PoH record.
+        assert_eq!(merged.txs[0].message().instructions().len(), 2);
+        let fallback: Vec<_> = merged
+            .fallback
+            .iter()
+            .map(|step| (step.label, step.blocking, step.txs.len()))
+            .collect();
+        assert_eq!(
+            fallback,
+            [
+                ("change_tip_receiver", true, 1),
+                ("change_block_builder", false, 1)
+            ]
+        );
     }
 
     /// A running `BundleStage` at slot 1. Don't destructure it with `..`: the guards must stay alive.
@@ -1791,9 +1841,8 @@ mod tests {
         // initialize tip distribution config
         // initialize tip payment config
         // initialize tip distribution account
-        // change tip receiver
-        // change block builder
-        const NUM_TXS_EXPECTED: usize = 5;
+        // change tip receiver + change block builder, in one transaction
+        const NUM_TXS_EXPECTED: usize = 4;
         let mut tx_count = 0;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
@@ -1804,6 +1853,7 @@ mod tests {
             }
             assert!(tx_count <= NUM_TXS_EXPECTED, "tx_count: {tx_count}");
         }
+        assert_eq!(tx_count, NUM_TXS_EXPECTED);
 
         let tip_payment_config_account = fixture
             .bank
@@ -1872,7 +1922,7 @@ mod tests {
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
         let start = Instant::now();
-        const MAX_EXPECTED_TXS: usize = 5; // 5 initial for tips
+        const MAX_EXPECTED_TXS: usize = 4; // 4 initial for tips
         let mut tx_count = 0;
         while start.elapsed() < Duration::from_secs(2) {
             if let Some(num_transactions) =
@@ -1916,7 +1966,7 @@ mod tests {
 
         let start = Instant::now();
         const PROCESSING_TIMEOUT: Duration = Duration::from_secs(10);
-        const MAX_EXPECTED_TXS: usize = 7; // 5 initial for tips + 2 transfers
+        const MAX_EXPECTED_TXS: usize = 6; // 4 initial for tips + 2 transfers
         let expected_balance = fixture.rent_exempt_minimum;
         let mut tx_count = 0;
         while (tx_count < MAX_EXPECTED_TXS
@@ -1976,7 +2026,7 @@ mod tests {
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
         let start = Instant::now();
-        const MAX_EXPECTED_TXS: usize = 5; // 5 initial for tips
+        const MAX_EXPECTED_TXS: usize = 4; // 4 initial for tips
         let mut tx_count = 0;
         while start.elapsed() < Duration::from_secs(2) {
             if let Some(num_transactions) =
@@ -2011,7 +2061,7 @@ mod tests {
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
         let start = Instant::now();
-        const MAX_EXPECTED_TXS: usize = 6; // 5 initial for tips
+        const MAX_EXPECTED_TXS: usize = 5; // 4 initial for tips
         let mut tx_count = 0;
         while start.elapsed() < Duration::from_secs(2) {
             if let Some(num_transactions) =
