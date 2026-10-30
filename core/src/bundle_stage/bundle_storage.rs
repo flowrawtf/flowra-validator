@@ -1,7 +1,6 @@
 use {
     crate::{
         banking_stage::{
-            consumer::Consumer,
             scheduler_messages::MaxAge,
             transaction_scheduler::{
                 receive_and_buffer::{PacketHandlingError, TransactionViewReceiveAndBuffer},
@@ -282,27 +281,33 @@ impl BundleStorage {
 
         // Returns true when the bundle should stay, after counting it if it goes.
         let mut keep = |bundle: &BundleTransactionId, stats: &mut PruneStats| -> bool {
+            // Only the two verdicts below prune, so only the two checks that produce them
+            // run: the blockhash's age (with the durable-nonce path) and the status cache.
+            // `check_transactions` would also derive each transaction's compute budget and
+            // fee, which execution recomputes anyway; over a full buffer that was most of
+            // the prune's time. The status cache lock is taken per bundle, not once for the
+            // sweep, so the workers committing to this bank are never held behind it.
             let verdict = {
-                let transactions: SmallVec<[&RuntimeTransactionView; 5]> = bundle
-                    .container_ids
-                    .iter()
-                    .map(|id| {
-                        container
-                            .get_transaction(*id)
-                            .expect("transaction must exist")
-                    })
-                    .collect();
-                let lock_results: SmallVec<[Result<(), TransactionError>; 5]> =
-                    SmallVec::from_elem(Ok(()), transactions.len());
-                Consumer::check_transactions_for_scheduling::<RuntimeTransactionView>(
-                    bank,
-                    &transactions,
-                    &lock_results,
-                    max_age,
-                    &mut error_counters,
-                )
-                .into_iter()
-                .find_map(|result| result.err())
+                let status_cache = bank.status_cache.read().unwrap();
+                bundle.container_ids.iter().find_map(|id| {
+                    let transaction = container
+                        .get_transaction(*id)
+                        .expect("transaction must exist");
+                    if let Err(err) = bank.check_transaction_without_status_cache(
+                        transaction,
+                        max_age,
+                        &mut error_counters,
+                    ) {
+                        return Some(err);
+                    }
+                    status_cache
+                        .get_status(
+                            transaction.message_hash(),
+                            transaction.recent_blockhash(),
+                            &bank.ancestors,
+                        )
+                        .map(|_| TransactionError::AlreadyProcessed)
+                })
             };
             match verdict {
                 Some(TransactionError::BlockhashNotFound) => stats.stale_blockhash += 1,
@@ -465,10 +470,10 @@ impl BundleStorage {
 
         for (idx, packet) in batch.iter().enumerate() {
             // bundles shall contain all valid packets; checked above
-            let packet_data = packet.data(..).unwrap();
+            let bytes = Bytes::copy_from_slice(packet.data(..).unwrap());
 
             match TransactionViewReceiveAndBuffer::try_handle_packet(
-                Bytes::copy_from_slice(packet_data),
+                bytes,
                 root_bank,
                 working_bank,
                 transaction_account_lock_limits,
