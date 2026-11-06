@@ -3812,7 +3812,8 @@ mod tests {
     #[test_case("recording", None)]
     #[test_case("cost", Some(TransactionError::WouldExceedMaxBlockCostLimit.into()))]
     #[test_case("account_lock", Some(TransactionError::AccountInUse.into()))]
-    #[test_case("execution", custom(1, 0x1771))]
+    // The block builder changes on its own, so its instruction is the first of its step.
+    #[test_case("execution", custom(0, 0x1771))]
     #[test_case("underfunded", custom(0, 0x1))]
     #[test_case("rotated", custom(0, 0x177e))]
     fn test_tip_preparation_failure_is_retryable(failure: &str, error: Option<TipProgramsError>) {
@@ -3905,7 +3906,13 @@ mod tests {
                 block_builder_commission: 0,
             }));
         assert!(tips.process(&worker.consumer, bank, &mut last_error));
-        assert_eq!(frame.record_receiver.drain().count(), 1);
+        // One record per crank step: recreating the tip distribution account is its own.
+        let steps = if matches!(failure, "underfunded" | "rotated") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(frame.record_receiver.drain().count(), steps);
         assert!(tips.process(&worker.consumer, bank, &mut last_error));
         assert!(frame.record_receiver.try_recv().is_err());
     }
