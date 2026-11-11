@@ -2448,7 +2448,6 @@ mod tests {
         let view =
             agave_transaction_view::transaction_view::SanitizedTransactionView::try_new_sanitized(
                 probe.clone(),
-                &sanitize_config(),
             )
             .unwrap();
         crate::transaction_priority::priority_tip_lamports(&view) > 0
