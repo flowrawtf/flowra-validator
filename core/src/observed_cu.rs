@@ -67,7 +67,7 @@ impl ObservedCu {
         }
         let observed = (consumed.saturating_mul(SCALE) / requested).min(SCALE) as u32;
         if let Some(ratio) = self.ratios.get(program) {
-            let _ = ratio.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            let _ = ratio.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 // current + (observed - current) / 2^EMA_SHIFT, without going negative.
                 let delta = (i64::from(observed) - i64::from(current)) >> EMA_SHIFT;
                 Some((i64::from(current) + delta) as u32)

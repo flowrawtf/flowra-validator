@@ -20,9 +20,7 @@ use {
     solana_clock::Slot,
     solana_pubkey::Pubkey,
     solana_runtime::bank::{Bank, BankId},
-    solana_runtime_transaction::{
-        sanitize_config::sanitize_config, transaction_meta::TransactionMeta,
-    },
+    solana_runtime_transaction::transaction_meta::TransactionMeta,
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     solana_transaction::TransactionError,
     std::{

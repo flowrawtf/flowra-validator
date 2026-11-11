@@ -9,7 +9,7 @@ use {
     itertools::Itertools,
     log::*,
     solana_account::{ReadableAccount, WritableAccount},
-    solana_accounts_db::utils::create_all_accounts_run_and_snapshot_dirs,
+    solana_accounts_db::utils::create_all_accounts_run_dirs,
     solana_client::client_error::ClientError,
     solana_genesis_utils::{
         MAX_GENESIS_ARCHIVE_UNPACKED_SIZE, OpenGenesisConfigError, open_genesis_config,
@@ -111,12 +111,11 @@ fn create_bank_from_snapshot(
         ..ProcessOptions::default()
     };
 
-    // Accounts must live under run/ + snapshot/ sub-dirs for snapshot extraction + bank-snapshot
-    // hardlinking to work.
-    let (account_run_paths, _account_snapshot_paths) =
-        create_all_accounts_run_and_snapshot_dirs(&[
-            PathBuf::from(ledger_path).join(Path::new("stake-meta.accounts"))
-        ])?;
+    // Accounts live under a run/ sub-dir, as the validator lays them out (4.5 dropped the
+    // snapshot/ sub-dir, agave #15895).
+    let account_run_paths = create_all_accounts_run_dirs(&[
+        PathBuf::from(ledger_path).join(Path::new("stake-meta.accounts"))
+    ])?;
 
     // Point the snapshot archive dirs at the ledger path (where a validator drops
     // `snapshot-<slot>-<hash>.tar.zst`). `SnapshotConfig::default()` is `usage: LoadOnly` with
