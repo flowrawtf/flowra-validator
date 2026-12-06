@@ -7,6 +7,7 @@
 pub mod claim_mev_workflow;
 pub mod jito_sdk;
 pub mod merkle_root_upload_workflow;
+pub mod merkle_tree;
 pub mod reclaim_rent_workflow;
 pub mod stake_meta_generator_workflow;
 
@@ -21,6 +22,7 @@ use {
                 TIP_ACCOUNT_SEED_6, TIP_ACCOUNT_SEED_7,
             },
         },
+        merkle_tree::MerkleTree,
         stake_meta_generator_workflow::StakeMetaGeneratorError::CheckedMathError,
     },
     log::*,
@@ -32,7 +34,6 @@ use {
     },
     solana_commitment_config::{CommitmentConfig, CommitmentLevel},
     solana_keypair::Keypair,
-    solana_merkle_tree::MerkleTree,
     solana_metrics::{datapoint_error, datapoint_warn},
     solana_program::{
         clock::{Epoch, Slot},
@@ -177,7 +178,7 @@ impl GeneratedMerkleTreeCollection {
 
                 let tip_distribution_meta = stake_meta.maybe_tip_distribution_meta.unwrap();
 
-                let merkle_tree = MerkleTree::new(&hashed_nodes[..], true);
+                let merkle_tree = MerkleTree::new(&hashed_nodes[..]);
                 let max_num_nodes = tree_nodes.len() as u64;
 
                 for (i, tree_node) in tree_nodes.iter_mut().enumerate() {
@@ -812,7 +813,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use {super::*, jito_tip_distribution::merkle_proof};
+    use {super::*, crate::jito_sdk::merkle_proof};
 
     #[test]
     fn test_merkle_tree_verify() {
@@ -851,7 +852,7 @@ mod tests {
 
         // First the nodes are hashed and merkle tree constructed
         let hashed_nodes: Vec<[u8; 32]> = tree_nodes.iter().map(|n| n.hash().to_bytes()).collect();
-        let mk = MerkleTree::new(&hashed_nodes[..], true);
+        let mk = MerkleTree::new(&hashed_nodes[..]);
         let root = mk.get_root().expect("to have valid root").to_bytes();
 
         // verify first node
@@ -1010,7 +1011,7 @@ mod tests {
             },
         ];
         let hashed_nodes: Vec<[u8; 32]> = tree_nodes.iter().map(|n| n.hash().to_bytes()).collect();
-        let merkle_tree = MerkleTree::new(&hashed_nodes[..], true);
+        let merkle_tree = MerkleTree::new(&hashed_nodes[..]);
         let gmt_0 = GeneratedMerkleTree {
             tip_distribution_account: tda_0,
             merkle_root_upload_authority,
@@ -1054,7 +1055,7 @@ mod tests {
             },
         ];
         let hashed_nodes: Vec<[u8; 32]> = tree_nodes.iter().map(|n| n.hash().to_bytes()).collect();
-        let merkle_tree = MerkleTree::new(&hashed_nodes[..], true);
+        let merkle_tree = MerkleTree::new(&hashed_nodes[..]);
         let gmt_1 = GeneratedMerkleTree {
             tip_distribution_account: tda_1,
             merkle_root_upload_authority,
