@@ -873,7 +873,11 @@ mod tests {
     }
 
     /// Pop every bundle in order, returning each one's leading signature.
-    fn pop_all(storage: &mut BundleStorage, slot: Slot, bank_id: BankId) -> Vec<Signature> {
+    fn pop_all(
+        storage: &mut BundleStorage,
+        slot: super::Slot,
+        bank_id: super::BankId,
+    ) -> Vec<Signature> {
         let mut order = Vec::new();
         while let Some(entry) = storage.pop_bundle(slot, bank_id) {
             order.push(first_signature(&entry));

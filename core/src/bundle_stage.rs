@@ -961,10 +961,11 @@ impl BundleStage {
         );
     }
 
-    /// Initialize and crank every managed tip program on `bank`, returning how many steps
-    /// failed. Programs are cranked independently: a program we cannot crank (wrong config, an
-    /// upstream program we do not fully control) must not stop us cranking the others, and
-    /// never stops bundle processing.
+    /// Initialize and crank every managed tip program on `bank`. Programs are cranked
+    /// independently: a program we cannot crank (wrong config, an upstream program we do not
+    /// fully control) must not stop us cranking the others. The outcome says how many steps
+    /// failed and whether our own program's failure can still succeed on a later poll, which
+    /// is the only failure that holds bundles.
     fn handle_tip_programs(
         bank: &Arc<Bank>,
         bundle_account_locker: &BundleAccountLocker,
@@ -1260,7 +1261,6 @@ mod tests {
         solana_system_transaction::transfer,
         solana_time_utils::timestamp,
         solana_vote_program::vote_state::VoteStateV4,
-        std::assert_matches,
         tempfile::TempDir,
     };
 
@@ -2245,13 +2245,14 @@ mod tests {
             ])))
             .unwrap();
         let exit = Arc::new(AtomicBool::new(false));
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let thread = {
             let exit = exit.clone();
             Builder::new()
                 .name("adhocHold".to_string())
                 .spawn(move || {
                     BundleStage::process_loop(
-                        bank_forks,
+                        sharable_banks,
                         receiver,
                         decision_maker,
                         consumer,

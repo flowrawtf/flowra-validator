@@ -7174,8 +7174,6 @@ version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92ee649074c8eaec79930b9aad6a6adcf87b2c77a4078bee1bf9a4442166a8da"
 dependencies = [
- "bincode",
- "qualifier_attr",
  "serde",
  "serde_bytes",
  "serde_derive",
@@ -7185,7 +7183,6 @@ dependencies = [
  "solana-frozen-abi-macro",
  "solana-instruction-error 3.1.0",
  "solana-pubkey 4.4.0",
- "solana-sysvar 5.0.0",
  "wincode",
 ]
 
@@ -11536,7 +11533,7 @@ checksum = "0ced92c60aa76ec4780a9d93f3bd64dfa916e1b998eacc6f1c110f3f444f02c9"
 
 [[package]]
 name = "solana-tip-distributor"
-version = "4.5.0-beta.0"
+version = "4.5.0-rc.1"
 dependencies = [
  "agave-feature-set",
  "agave-snapshots",
@@ -11559,11 +11556,11 @@ dependencies = [
  "solana-commitment-config",
  "solana-compute-budget-interface",
  "solana-genesis-utils",
+ "solana-hash",
  "solana-instruction 4.0.0",
  "solana-keypair",
  "solana-ledger",
  "solana-measure",
- "solana-merkle-tree",
  "solana-metrics",
  "solana-program 5.1.0",
  "solana-program-runtime",
@@ -11572,6 +11569,7 @@ dependencies = [
  "solana-rpc-client-api",
  "solana-runtime",
  "solana-sdk-ids",
+ "solana-sha256-hasher",
  "solana-shred-version",
  "solana-signature",
  "solana-signer",
