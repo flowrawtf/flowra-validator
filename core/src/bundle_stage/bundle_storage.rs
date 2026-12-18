@@ -545,7 +545,10 @@ impl BundleStorage {
             .into_iter()
             .chain(self.cost_model_buffered_bundles.drain(..))
         {
-            remove_ids(&mut self.transaction_view_state_container, &bundle.container_ids);
+            remove_ids(
+                &mut self.transaction_view_state_container,
+                &bundle.container_ids,
+            );
         }
         num_bundles
     }
@@ -745,9 +748,7 @@ pub(super) mod tests {
         assert_eq!(bundle_storage.num_packets_buffered(), 1);
 
         // The survivor is the live one, and it is still poppable.
-        let popped = bundle_storage
-            .pop_bundle(bank.slot())
-            .unwrap();
+        let popped = bundle_storage.pop_bundle(bank.slot()).unwrap();
         assert_eq!(popped.transactions.len(), 1);
         assert_eq!(
             *popped.transactions[0].recent_blockhash(),
@@ -810,9 +811,7 @@ pub(super) mod tests {
                 .is_ok()
         );
         // Pop it and push it back through the cost-model retry path.
-        let popped = bundle_storage
-            .pop_bundle(bank.slot())
-            .unwrap();
+        let popped = bundle_storage.pop_bundle(bank.slot()).unwrap();
         bundle_storage.retry_bundle(popped);
         assert_eq!(bundle_storage.cost_model_buffered_bundles_len(), 1);
 
@@ -844,7 +843,7 @@ pub(super) mod tests {
     }
 
     /// Pop every bundle in order, returning each one's leading signature.
-    fn pop_all(storage: &mut BundleStorage, slot: Slot) -> Vec<Signature> {
+    fn pop_all(storage: &mut BundleStorage, slot: super::Slot) -> Vec<Signature> {
         let mut order = Vec::new();
         while let Some(entry) = storage.pop_bundle(slot) {
             order.push(first_signature(&entry));

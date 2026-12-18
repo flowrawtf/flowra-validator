@@ -29,6 +29,7 @@ use {
     crossbeam_channel::{Receiver, RecvTimeoutError},
     smallvec::SmallVec,
     solana_gossip::cluster_info::ClusterInfo,
+    solana_keypair::Keypair,
     solana_measure::measure_us,
     solana_poh::{poh_recorder::PohRecorder, transaction_recorder::TransactionRecorder},
     solana_pubkey::Pubkey,
@@ -845,16 +846,12 @@ impl BundleStage {
                 block_builder_fee_info,
                 consume_worker_metrics,
             );
-            if outcome.failures > 0 {
-                bundle_stage_metrics.tip_programs_error += outcome.failures as u64;
-            }
             if outcome.hold_bundles() {
                 // Our own program's crank can still succeed on this bank. Bundles run now would
                 // tip PDAs whose receiver still names the previous leader, and the next
                 // successful crank would pay those tips out to it. Retry on the next poll,
                 // counting and logging the failure once per bank.
-                if last_tip_update.replace((bank.bank_id(), false))
-                    != Some((bank.bank_id(), false))
+                if last_tip_update.replace((bank.bank_id(), false)) != Some((bank.bank_id(), false))
                 {
                     bundle_stage_metrics.tip_programs_error += outcome.failures as u64;
                     error!("tip programs error, not processing bundles");
@@ -1025,7 +1022,7 @@ impl BundleStage {
             // pubkey: the system program, which the crank must pass writable and the runtime
             // demotes to read-only (ConstraintMut). Wait for it, as upstream does.
             if !block_builder_known {
-                outcome.record_failure(primary, &BundleExecutionError::ErrorRetryable);
+                outcome.record_failure(primary, true, &BundleExecutionError::ErrorRetryable);
                 continue;
             }
 
@@ -1034,11 +1031,7 @@ impl BundleStage {
                 Err(e) => {
                     // The config the crank reads is missing or unreadable; the chain cannot run.
                     warn!("tip program {program} crank could not be built: {e:?}");
-                    outcome.record_failure(
-                        primary,
-                        true,
-                        &BundleExecutionError::ErrorNonRetryable,
-                    );
+                    outcome.record_failure(primary, true, &BundleExecutionError::ErrorNonRetryable);
                     continue;
                 }
             };
@@ -1480,6 +1473,46 @@ mod tests {
             );
         }
         assert_eq!(metrics.num_bundles_cleared.0, 1);
+    }
+
+    /// Until the block engine publishes its builder the fee info is `Default`; the crank waits
+    /// for it and bundles are held, as upstream's `ErrorRetryable` did.
+    #[test]
+    fn test_missing_block_builder_fee_info_holds_bundles() {
+        let bank = Arc::new(Bank::new_for_tests(&GenesisConfig::default()));
+        let config = TipManagerConfig::default();
+        let tip_manager = TipManager::new(config.clone());
+        // Both tip programs are initialized, so only the crank needs block-builder info.
+        for (config_pubkey, program_id) in [
+            (
+                tip_manager.tip_payment_config_pubkey(),
+                config.tip_payment_program_id,
+            ),
+            (
+                tip_manager.tip_distribution_config_pubkey(),
+                config.tip_distribution_program_id,
+            ),
+        ] {
+            bank.store_account(
+                &config_pubkey,
+                &AccountSharedData::new_with_data(1, vec![0; 8], &program_id),
+            );
+        }
+        let (consumer, _record_receiver) = new_consumer();
+
+        let outcome = BundleStage::handle_tip_programs(
+            &bank,
+            &BundleAccountLocker::default(),
+            &consumer,
+            &TipManagers::new(vec![config]),
+            &cluster_info_for(Arc::new(Keypair::new())),
+            &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
+            &ConsumeWorkerMetrics::new(),
+        );
+
+        assert_eq!(outcome.failures, 1);
+        assert!(outcome.hold_bundles());
+        assert!(!outcome.skip_bundles());
     }
 
     #[test]
@@ -2441,19 +2474,8 @@ mod tests {
             DecisionMaker::new(shared_leader_state, migration_status.clone(), clock.clone());
         migration_status.enable_alpenglow_for_tests();
         clock.update(23, Instant::now(), Duration::from_secs(3600));
-        let (record_sender, _record_receiver) = solana_poh::record_channels::record_channels(false);
-        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
-        let consumer = BundleConsumer::new(
-            Committer::new(None, replay_vote_sender, None),
-            TransactionRecorder::new(record_sender),
-            None,
-        );
-        let identity = Arc::new(Keypair::new());
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&identity.pubkey(), timestamp()),
-            identity,
-            SocketAddrSpace::Unspecified,
-        ));
+        let (consumer, _record_receiver) = new_consumer();
+        let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
         let (sender, receiver) = bounded(16);
         sender
             .send(VerifiedPacketBundle::new(PacketBatch::from(vec![

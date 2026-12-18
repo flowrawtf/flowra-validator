@@ -806,7 +806,11 @@ mod tests {
                     drop(batch_1);
                     Instant::now()
                 });
-                assert!(wait_for_account_locks(&bank, &bundle, Duration::from_secs(1)));
+                assert!(wait_for_account_locks(
+                    &bank,
+                    &bundle,
+                    Duration::from_secs(1)
+                ));
                 (Instant::now(), holder.join().unwrap())
             });
             samples.push(acquired.saturating_duration_since(released));
